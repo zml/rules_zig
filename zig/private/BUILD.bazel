@@ -60,7 +60,11 @@ bzl_library(
     name = "settings",
     srcs = ["settings.bzl"],
     visibility = ["//zig:__subpackages__"],
-    deps = ["@bazel_skylib//rules:common_settings"],
+    deps = [
+        "//zig/private/providers:zig_settings_info",
+        "@bazel_skylib//rules:common_settings",
+        "@llvm//:module_split",
+    ],
 )
 
 bzl_library(

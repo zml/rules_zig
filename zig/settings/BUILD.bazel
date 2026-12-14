@@ -1,6 +1,8 @@
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "repeatable_string_flag", "string_flag")
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "int_flag", "repeatable_string_flag", "string_flag")
 load(
     "//zig/private:settings.bzl",
+    "CC_CODEGEN_SPLIT_STRATEGY_VALUES",
     "MODE_VALUES",
     "THREADED_VALUES",
     "bazel_strip",
@@ -9,6 +11,10 @@ load(
 
 settings(
     name = "settings",
+    cc_codegen_partitions = ":cc_codegen_partitions",
+    cc_codegen_split_strategy = ":cc_codegen_split_strategy",
+    host_cc_codegen_partitions = ":host_cc_codegen_partitions",
+    host_cc_codegen_split_strategy = ":host_cc_codegen_split_strategy",
     host_mode = ":host_mode",
     host_threaded = ":host_threaded",
     host_use_cc_common_link = ":host_use_cc_common_link",
@@ -67,6 +73,63 @@ bool_flag(
     name = "host_use_cc_toolchain_codegen",
     build_setting_default = False,
     visibility = ["//visibility:private"],
+)
+
+int_flag(
+    name = "cc_codegen_partitions",
+    build_setting_default = 1,
+    visibility = ["//visibility:private"],
+)
+
+int_flag(
+    name = "host_cc_codegen_partitions",
+    build_setting_default = 1,
+    visibility = ["//visibility:private"],
+)
+
+string_flag(
+    name = "cc_codegen_split_strategy",
+    build_setting_default = "callgraph",
+    values = CC_CODEGEN_SPLIT_STRATEGY_VALUES,
+    visibility = ["//visibility:private"],
+)
+
+string_flag(
+    name = "host_cc_codegen_split_strategy",
+    build_setting_default = "callgraph",
+    values = CC_CODEGEN_SPLIT_STRATEGY_VALUES,
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "cc_codegen_single_partition",
+    flag_values = {":cc_codegen_partitions": "1"},
+)
+
+config_setting(
+    name = "host_cc_codegen_single_partition",
+    flag_values = {":host_cc_codegen_partitions": "1"},
+)
+
+selects.config_setting_group(
+    name = "module_splitter_disabled",
+    match_all = [
+        ":cc_codegen_single_partition",
+        ":host_cc_codegen_single_partition",
+    ],
+)
+
+filegroup(name = "no_module_splitter")
+
+# Avoid analyzing @llvm//tools:module_split unless bitcode partitioning is
+# enabled for either the target or host configuration.
+alias(
+    name = "module_splitter",
+    actual = select({
+        ":module_splitter_disabled": ":no_module_splitter",
+        "//conditions:default": "@llvm//tools:module_split",
+    }),
+    visibility = ["//zig:__subpackages__"],
 )
 
 string_flag(

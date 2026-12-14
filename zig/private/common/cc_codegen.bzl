@@ -1,5 +1,7 @@
 """Compile Zig IR using the resolved C/C++ toolchain."""
 
+load("@llvm//:module_split.bzl", "split_llvm_module")
+load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load(":cc_common.bzl", "cc_common_ext")
 load(":semver.bzl", "semver")
 
@@ -14,6 +16,21 @@ _OPTIMIZATION = {
     "release_small": "-Oz",
 }
 
+def _zero_pad(value, width):
+    text = str(value)
+    if len(text) >= width:
+        return text
+    return ("0" * (width - len(text))) + text
+
+def _has_lto_flag(flags):
+    enabled = False
+    for flag in flags:
+        if flag == "-fno-lto":
+            enabled = False
+        elif flag == "-flto" or flag.startswith("-flto="):
+            enabled = True
+    return enabled
+
 def zig_cc_codegen_validate(ctx, *, zigtoolchaininfo, settings, root_module):
     """Reject configurations the raw-IR adapter cannot preserve.
 
@@ -25,6 +42,8 @@ def zig_cc_codegen_validate(ctx, *, zigtoolchaininfo, settings, root_module):
     """
     if not semver.gte(zigtoolchaininfo.zig_version, "0.17.1"):
         fail("C/C++ toolchain code generation requires Zig 0.17.1 or later.")
+    if settings.cc_codegen_partitions < 1:
+        fail("C/C++ toolchain code generation partitions must be at least 1, got {}.".format(settings.cc_codegen_partitions))
     if ctx.attr.csrcs or ctx.attr.copts:
         fail("C/C++ toolchain code generation requires C sources in cc_library dependencies rather than csrcs/copts.")
     if ctx.file.linker_script or ctx.attr.emit_asm:
@@ -54,8 +73,26 @@ def zig_llvm_machine_flags(arch):
         return ["-mllvm", "-enable-machine-outliner=never"]
     return []
 
-def zig_cc_codegen(ctx, *, raw, output, cc_toolchain, feature_configuration, mode, arch, user_compile_flags = []):
-    """Register a Clang compilation in the C/C++ compile execution group.
+def zig_cc_codegen(
+        ctx,
+        *,
+        raw,
+        output = None,
+        cc_toolchain,
+        feature_configuration,
+        mode,
+        arch,
+        user_compile_flags = [],
+        partitions = 1,
+        splitter = None,
+        split_strategy = "callgraph",
+        object_extension = ".o",
+        name = None):
+    """Register Clang compilation(s) in the C/C++ compile execution group.
+
+    When `partitions > 1`, splits the raw LLVM bitcode module into `partitions`
+    shards using `@llvm//:module_split.bzl` before invoking Clang in parallel on
+    each shard and merging the resulting compilation outputs.
 
     Compiler/IR compatibility and target alignment belong to the caller.
     Configure an explicit code model on both toolchains: Zig records it in IR,
@@ -72,18 +109,27 @@ def zig_cc_codegen(ctx, *, raw, output, cc_toolchain, feature_configuration, mod
     Args:
         ctx: Zig rule context.
         raw: Raw bitcode input.
-        output: Declared object output, native or bitcode according to the C/C++ flags.
+        output: Declared single object output (only valid when `partitions == 1`).
         cc_toolchain: C/C++ toolchain from the cpp_compile execution group.
         feature_configuration: Compilation features, with distributed ThinLTO disabled.
         mode: Zig optimization mode.
         arch: Zig target architecture.
         user_compile_flags: Additional caller flags, after the C/C++ configuration flags.
+        partitions: Number of bitcode shards to split into before Clang codegen (`>= 1`).
+        splitter: Executable `File` or `FilesToRunProvider` for `@llvm//tools:module_split`.
+        split_strategy: Partitioning strategy passed to `split_llvm_module`.
+        object_extension: Object file extension when declaring outputs (e.g. `".o"`, `".obj"`).
+        name: Base name for generated shard and object filenames (defaults to `ctx.label.name`).
 
     Returns:
-        CcCompilationOutputs containing the native or bitcode object.
+        CcCompilationOutputs containing the native or bitcode object(s).
     """
     if "clang" not in cc_toolchain.compiler:
         fail("Zig C/C++ toolchain code generation requires Clang, got '{}'.".format(cc_toolchain.compiler))
+    if partitions < 1:
+        fail("Zig C/C++ toolchain code generation partitions must be at least 1, got {}.".format(partitions))
+    if partitions > 1 and output != None:
+        fail("Zig C/C++ toolchain code generation cannot accept a single explicit output when partitions > 1.")
 
     # Zig emits PIC IR on the C/C++ link path; select the matching target machine.
     flags = [_OPTIMIZATION[mode], "-fPIC"]
@@ -101,17 +147,58 @@ def zig_cc_codegen(ctx, *, raw, output, cc_toolchain, feature_configuration, mod
         flags.append("-fdebug-info-for-profiling")
 
     flags.extend(zig_llvm_machine_flags(arch))
-    return cc_common_ext.llvm_ir_compile(
+    compile_flags = ctx.fragments.cpp.copts + ctx.fragments.cpp.conlyopts + flags + user_compile_flags
+    execution_requirements = {tag: "" for tag in ctx.attr.tags}
+    output_name = name or ctx.label.name
+
+    shards = split_llvm_module(
         actions = ctx.actions,
-        feature_configuration = feature_configuration,
-        cc_toolchain = cc_toolchain,
         src = raw,
-        name = ctx.label.name,
-        use_pic = True,
+        name = output_name,
+        num_partitions = partitions,
+        splitter = splitter,
+        strategy = split_strategy,
+        prepass = "none" if mode == "debug" else "dce-merge",
+        clone_constants = "none" if _has_lto_flag(compile_flags) else "available_externally",
         exec_group = "cpp_compile",
-        output = output,
-        user_compile_flags = ctx.fragments.cpp.copts + ctx.fragments.cpp.conlyopts + flags + user_compile_flags,
-        execution_requirements = {tag: "" for tag in ctx.attr.tags},
-        mnemonic = "ZigClangCompile",
-        progress_message = "Compiling Zig LLVM IR %{output}",
+        execution_requirements = execution_requirements,
     )
+
+    if len(shards) == 1:
+        return cc_common_ext.llvm_ir_compile(
+            actions = ctx.actions,
+            feature_configuration = feature_configuration,
+            cc_toolchain = cc_toolchain,
+            src = shards[0],
+            name = output_name,
+            use_pic = True,
+            exec_group = "cpp_compile",
+            output = output or ctx.actions.declare_file(output_name + object_extension),
+            user_compile_flags = compile_flags,
+            execution_requirements = execution_requirements,
+            mnemonic = "ZigClangCompile",
+            progress_message = "Compiling Zig LLVM IR %{output}",
+        )
+
+    width = max(2, len(str(len(shards) - 1)))
+    part_outputs = []
+    for index, shard in enumerate(shards):
+        part_name = "{}.part_{}".format(output_name, _zero_pad(index, width))
+        part_output = ctx.actions.declare_file(part_name + object_extension)
+        part_outputs.append(
+            cc_common_ext.llvm_ir_compile(
+                actions = ctx.actions,
+                feature_configuration = feature_configuration,
+                cc_toolchain = cc_toolchain,
+                src = shard,
+                name = part_name,
+                use_pic = True,
+                exec_group = "cpp_compile",
+                output = part_output,
+                user_compile_flags = compile_flags,
+                execution_requirements = execution_requirements,
+                mnemonic = "ZigClangCompile",
+                progress_message = "Compiling Zig LLVM IR %{output}",
+            ),
+        )
+    return cc_common.merge_compilation_outputs(compilation_outputs = part_outputs)

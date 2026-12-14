@@ -59,8 +59,10 @@ bzl_library(
     srcs = ["cc_codegen.bzl"],
     visibility = ["//zig:__subpackages__"],
     deps = [
-        "cc_common",
+        ":cc_common",
         ":semver",
+        "@llvm//:module_split",
+        "@rules_cc//cc/common:cc_common",
     ],
 )
 
@@ -80,10 +82,12 @@ bzl_library(
     srcs = ["thin_lto.bzl"],
     visibility = ["//zig:__subpackages__"],
     deps = [
-        "cc_codegen",
-        "cc_common",
-        "semver",
+        ":cc_codegen",
+        ":cc_common",
+        ":semver",
         "@bazel_features//:features",
+        "@llvm//:module_split",
+        "@rules_cc//cc/common:cc_common",
     ],
 )
 

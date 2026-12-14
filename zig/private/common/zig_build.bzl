@@ -64,6 +64,10 @@ ATTRS = {
         default = "//zig/private/worker:tool",
         cfg = config.exec("zig"),
     ),
+    "_module_splitter": attr.label(
+        default = "//zig/settings:module_splitter",
+        cfg = config.exec("cpp_compile"),
+    ),
     "main": attr.label(
         allow_single_file = ZIG_SOURCE_EXTENSIONS,
         doc = """\
@@ -818,6 +822,12 @@ def zig_build_impl(ctx, *, kind):
     # Perform any separate C/C++ link and prepare library link metadata.
     compilation_outputs = None
     if build_object and bin_output:
+        partitions = settings.cc_codegen_partitions
+        splitter = None
+        if (thin_lto or cc_codegen) and partitions > 1:
+            splitter = ctx.attr._module_splitter[DefaultInfo].files_to_run
+            if not splitter.executable:
+                fail("Parallel C/C++ toolchain code generation requires the LLVM module splitter tool.")
         if thin_lto:
             compilation_outputs = zig_thin_lto_prelink(
                 ctx,
@@ -826,9 +836,13 @@ def zig_build_impl(ctx, *, kind):
                 feature_configuration = feature_configuration,
                 mode = settings.mode,
                 arch = zigtargetinfo.triple.arch,
+                partitions = partitions,
+                splitter = splitter,
+                split_strategy = settings.cc_codegen_split_strategy,
             )
         elif cc_codegen:
-            object_file = ctx.actions.declare_file(ctx.label.name + _object_extension(zigtargetinfo.triple.os))
+            object_ext = _object_extension(zigtargetinfo.triple.os)
+            object_file = ctx.actions.declare_file(ctx.label.name + object_ext) if partitions == 1 else None
             compilation_outputs = zig_cc_codegen(
                 ctx,
                 raw = compile_bin_output,
@@ -837,6 +851,10 @@ def zig_build_impl(ctx, *, kind):
                 feature_configuration = codegen_features,
                 mode = settings.mode,
                 arch = zigtargetinfo.triple.arch,
+                partitions = partitions,
+                splitter = splitter,
+                split_strategy = settings.cc_codegen_split_strategy,
+                object_extension = object_ext,
             )
         else:
             # The same PIC object can be used for either C/C++ link mode.

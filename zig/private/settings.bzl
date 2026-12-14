@@ -1,6 +1,7 @@
 """Implementation of the settings rule."""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@llvm//:module_split.bzl", "MODULE_SPLIT_STRATEGIES")
 load("//zig/private/providers:zig_settings_info.bzl", "ZigSettingsInfo")
 
 DOC = """\
@@ -38,6 +39,8 @@ THREADED_VALUES = ["multi", "single"]
 
 STRIP_VALUES = ["always", "never", "sometimes"]
 
+CC_CODEGEN_SPLIT_STRATEGY_VALUES = list(MODULE_SPLIT_STRATEGIES)
+
 ATTRS = {
     "incremental": attr.label(
         doc = "Whether to use experimental incremental compilation for target compilations.",
@@ -69,6 +72,22 @@ ATTRS = {
     ),
     "host_use_cc_toolchain_codegen": attr.label(
         doc = "Whether to use the C/C++ toolchain for Zig machine-code generation in the host configuration.",
+        mandatory = True,
+    ),
+    "cc_codegen_partitions": attr.label(
+        doc = "Number of LLVM bitcode partitions for parallel C/C++ toolchain code generation.",
+        mandatory = True,
+    ),
+    "host_cc_codegen_partitions": attr.label(
+        doc = "Number of LLVM bitcode partitions for parallel C/C++ toolchain code generation in the host configuration.",
+        mandatory = True,
+    ),
+    "cc_codegen_split_strategy": attr.label(
+        doc = "Partitioning strategy for LLVM bitcode splitting during C/C++ toolchain code generation.",
+        mandatory = True,
+    ),
+    "host_cc_codegen_split_strategy": attr.label(
+        doc = "Partitioning strategy for LLVM bitcode splitting during C/C++ toolchain code generation in the host configuration.",
         mandatory = True,
     ),
     "threaded": attr.label(
@@ -152,6 +171,8 @@ def _settings_impl(ctx):
 
     use_cc_common_link = ctx.attr.host_use_cc_common_link[BuildSettingInfo].value if is_exec_configuration else ctx.attr.use_cc_common_link[BuildSettingInfo].value
     use_cc_toolchain_codegen = ctx.attr.host_use_cc_toolchain_codegen[BuildSettingInfo].value if is_exec_configuration else ctx.attr.use_cc_toolchain_codegen[BuildSettingInfo].value
+    cc_codegen_partitions = ctx.attr.host_cc_codegen_partitions[BuildSettingInfo].value if is_exec_configuration else ctx.attr.cc_codegen_partitions[BuildSettingInfo].value
+    cc_codegen_split_strategy = ctx.attr.host_cc_codegen_split_strategy[BuildSettingInfo].value if is_exec_configuration else ctx.attr.cc_codegen_split_strategy[BuildSettingInfo].value
 
     strip = _resolve_strip(ctx, ctx.attr._bazel_strip[BazelStripInfo].strip)
     if strip:
@@ -166,6 +187,8 @@ def _settings_impl(ctx):
         threaded = threaded,
         use_cc_common_link = use_cc_common_link,
         use_cc_toolchain_codegen = use_cc_toolchain_codegen,
+        cc_codegen_partitions = cc_codegen_partitions,
+        cc_codegen_split_strategy = cc_codegen_split_strategy,
         strip = strip,
         args = args,
     )

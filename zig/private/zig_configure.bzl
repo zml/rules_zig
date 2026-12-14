@@ -2,7 +2,7 @@
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load("//zig/private:settings.bzl", "MODE_VALUES", "THREADED_VALUES")
+load("//zig/private:settings.bzl", "CC_CODEGEN_SPLIT_STRATEGY_VALUES", "MODE_VALUES", "THREADED_VALUES")
 
 DOC = """\
 Transitions a target and its dependencies to a different configuration.
@@ -117,6 +117,14 @@ def _zig_transition_impl(settings, attr):
         result["//zig/settings:use_cc_toolchain_codegen"] = attr.use_cc_toolchain_codegen == 1
     if attr.host_use_cc_toolchain_codegen != -1:
         result["//zig/settings:host_use_cc_toolchain_codegen"] = attr.host_use_cc_toolchain_codegen == 1
+    if attr.cc_codegen_partitions != 0:
+        result["//zig/settings:cc_codegen_partitions"] = attr.cc_codegen_partitions
+    if attr.host_cc_codegen_partitions != 0:
+        result["//zig/settings:host_cc_codegen_partitions"] = attr.host_cc_codegen_partitions
+    if attr.cc_codegen_split_strategy:
+        result["//zig/settings:cc_codegen_split_strategy"] = attr.cc_codegen_split_strategy
+    if attr.host_cc_codegen_split_strategy:
+        result["//zig/settings:host_cc_codegen_split_strategy"] = attr.host_cc_codegen_split_strategy
     if attr.mode:
         result["//zig/settings:mode"] = attr.mode
     if attr.host_mode:
@@ -145,6 +153,10 @@ _zig_transition = transition(
         "//zig/settings:host_use_cc_common_link",
         "//zig/settings:use_cc_toolchain_codegen",
         "//zig/settings:host_use_cc_toolchain_codegen",
+        "//zig/settings:cc_codegen_partitions",
+        "//zig/settings:host_cc_codegen_partitions",
+        "//zig/settings:cc_codegen_split_strategy",
+        "//zig/settings:host_cc_codegen_split_strategy",
         "//zig/settings:mode",
         "//zig/settings:host_mode",
         "//zig/settings:threaded",
@@ -162,6 +174,10 @@ _zig_transition = transition(
         "//zig/settings:host_use_cc_common_link",
         "//zig/settings:use_cc_toolchain_codegen",
         "//zig/settings:host_use_cc_toolchain_codegen",
+        "//zig/settings:cc_codegen_partitions",
+        "//zig/settings:host_cc_codegen_partitions",
+        "//zig/settings:cc_codegen_split_strategy",
+        "//zig/settings:host_cc_codegen_split_strategy",
         "//zig/settings:mode",
         "//zig/settings:host_mode",
         "//zig/settings:threaded",
@@ -228,6 +244,24 @@ def _make_attrs(*, executable):
             doc = "Use the resolved Clang C/C++ toolchain for Zig machine-code generation and linking in the host configuration. -1 preserves the current setting, 0 disables it, and 1 enables it.",
             values = [-1, 0, 1],
             default = -1,
+        ),
+        "cc_codegen_partitions": attr.int(
+            doc = "Number of LLVM bitcode partitions for parallel C/C++ toolchain code generation. 0 preserves the current setting; values >= 1 override it.",
+            default = 0,
+        ),
+        "host_cc_codegen_partitions": attr.int(
+            doc = "Number of LLVM bitcode partitions for parallel C/C++ toolchain code generation in the host configuration. 0 preserves the current setting; values >= 1 override it.",
+            default = 0,
+        ),
+        "cc_codegen_split_strategy": attr.string(
+            doc = "Partitioning strategy for LLVM bitcode splitting during C/C++ toolchain code generation.",
+            mandatory = False,
+            values = CC_CODEGEN_SPLIT_STRATEGY_VALUES,
+        ),
+        "host_cc_codegen_split_strategy": attr.string(
+            doc = "Partitioning strategy for LLVM bitcode splitting during C/C++ toolchain code generation in the host configuration.",
+            mandatory = False,
+            values = CC_CODEGEN_SPLIT_STRATEGY_VALUES,
         ),
         "mode": attr.string(
             doc = "The build mode setting, corresponds to the `-O` Zig compiler flag. `auto` follows Bazel's `--compilation_mode`.",

@@ -9,6 +9,8 @@ load(":util.bzl", "assert_find_action", "canonical_label")
 
 _SETTING = canonical_label("@//zig/settings:use_cc_toolchain_codegen")
 _HOST_SETTING = canonical_label("@//zig/settings:host_use_cc_toolchain_codegen")
+_PARTITIONS_SETTING = canonical_label("@//zig/settings:cc_codegen_partitions")
+_STRATEGY_SETTING = canonical_label("@//zig/settings:cc_codegen_split_strategy")
 _SETTINGS = {
     _SETTING: True,
     "//command_line_option:features": ["-thin_lto"],
@@ -25,7 +27,7 @@ def _pipeline_test_impl(ctx):
     actions = analysistest.target_actions(env)
     native = [action for action in actions if action.mnemonic == "ZigClangCompile"]
     asserts.equals(env, 2, len(native))
-    asserts.false(env, any([action.mnemonic in ("ZigThinLTOPrepare", "CcLtoBackendCompile") for action in actions]))
+    asserts.false(env, any([action.mnemonic in ("LlvmModuleSplit", "ZigThinLTOPrepare", "CcLtoBackendCompile") for action in actions]))
     if emit and runtime and link:
         for frontend in (emit, runtime):
             raw = frontend.outputs.to_list()[0]
@@ -71,6 +73,33 @@ def _distributed_lto_test_impl(ctx):
 
 _distributed_lto_test = analysistest.make(_distributed_lto_test_impl, config_settings = _SETTINGS | {
     "//command_line_option:features": ["thin_lto", "-thin_lto_all_linkstatic_use_shared_nonlto_backends"],
+})
+
+def _distributed_lto_split_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    emit = assert_find_action(env, "ZigEmitBitcode")
+    split = assert_find_action(env, "LlvmModuleSplit")
+    runtime = assert_find_action(env, "ZigCompilerRuntime")
+    compile = assert_find_action(env, "ZigClangCompile")
+    index = assert_find_action(env, "CppLTOIndexing")
+    link = assert_find_action(env, "CppLink")
+    actions = analysistest.target_actions(env)
+    prepares = [action for action in actions if action.mnemonic == "ZigThinLTOPrepare"]
+    backends = [action for action in actions if action.mnemonic == "CcLtoBackendCompile"]
+    asserts.equals(env, 3, len(prepares))
+    asserts.equals(env, 3, len(backends))
+    if emit and split and runtime and compile and index and link:
+        asserts.true(env, emit.outputs.to_list()[0] in split.inputs.to_list())
+        asserts.true(env, "--clone-constants=none" in split.argv)
+        asserts.equals(env, 3, len(split.outputs.to_list()))
+        asserts.true(env, runtime.outputs.to_list()[0] in compile.inputs.to_list())
+        asserts.true(env, "-fno-lto" in compile.argv)
+        asserts.true(env, compile.outputs.to_list()[0] in link.inputs.to_list())
+    return analysistest.end(env)
+
+_distributed_lto_split_test = analysistest.make(_distributed_lto_split_test_impl, config_settings = _SETTINGS | {
+    "//command_line_option:features": ["thin_lto", "-thin_lto_all_linkstatic_use_shared_nonlto_backends"],
+    _PARTITIONS_SETTING: 3,
 })
 
 def _exclude_runtime_test_impl(ctx):
@@ -172,6 +201,87 @@ _reject_zig_flto_test = analysistest.make(_unsupported_test_impl, attrs = {"mess
 _fuzz_test = analysistest.make(_unsupported_test_impl, attrs = {"message": attr.string()}, expect_failure = True, config_settings = _SETTINGS | {canonical_label("@//zig/settings:zigopt"): ["-ffuzz"]})
 _runtime_mode_test = analysistest.make(_unsupported_test_impl, attrs = {"message": attr.string()}, expect_failure = True, config_settings = _SETTINGS | {canonical_label("@//zig/settings:zigopt"): ["--debug-rt=Debug"]})
 _assembly_test = analysistest.make(_unsupported_test_impl, attrs = {"message": attr.string()}, expect_failure = True, config_settings = _SETTINGS)
+_invalid_partitions_test = analysistest.make(_unsupported_test_impl, attrs = {"message": attr.string()}, expect_failure = True, config_settings = _SETTINGS | {_PARTITIONS_SETTING: 0})
+
+def _split_partitions_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    emit = assert_find_action(env, "ZigEmitBitcode")
+    split = assert_find_action(env, "LlvmModuleSplit")
+    runtime = assert_find_action(env, "ZigCompilerRuntime")
+    link = assert_find_action(env, "CppLink")
+    actions = analysistest.target_actions(env)
+    compiles = [action for action in actions if action.mnemonic == "ZigClangCompile"]
+    asserts.equals(env, 4, len(compiles))
+    if emit and split and runtime and link:
+        raw = emit.outputs.to_list()[0]
+        asserts.true(env, raw in split.inputs.to_list())
+        shards = split.outputs.to_list()
+        asserts.equals(env, 3, len(shards))
+        asserts.true(env, "--strategy=" + ctx.attr.expected_strategy in split.argv)
+        asserts.true(env, "--clone-constants=" + ctx.attr.expected_clone_constants in split.argv)
+        link_inputs = link.inputs.to_list()
+        for shard in shards:
+            asserts.true(env, shard.basename.endswith(".bc"))
+            consumers = [action for action in compiles if shard in action.inputs.to_list()]
+            asserts.equals(env, 1, len(consumers))
+            if consumers:
+                asserts.true(env, consumers[0].outputs.to_list()[0] in link_inputs)
+        runtime_raw = runtime.outputs.to_list()[0]
+        runtime_consumers = [action for action in compiles if runtime_raw in action.inputs.to_list()]
+        asserts.equals(env, 1, len(runtime_consumers))
+        if runtime_consumers:
+            asserts.true(env, runtime_consumers[0].outputs.to_list()[0] in link_inputs)
+    return analysistest.end(env)
+
+_split_partitions_test = analysistest.make(
+    _split_partitions_test_impl,
+    attrs = {
+        "expected_clone_constants": attr.string(default = "available_externally"),
+        "expected_strategy": attr.string(default = "callgraph"),
+    },
+    config_settings = _SETTINGS | {
+        _PARTITIONS_SETTING: 3,
+    },
+)
+
+_split_partitions_lto_test = analysistest.make(
+    _split_partitions_test_impl,
+    attrs = {
+        "expected_clone_constants": attr.string(default = "none"),
+        "expected_strategy": attr.string(default = "lpt"),
+    },
+    config_settings = _SETTINGS | {
+        "//command_line_option:copt": ["-flto=full"],
+        "//command_line_option:linkopt": ["-flto=full"],
+        _PARTITIONS_SETTING: 3,
+        _STRATEGY_SETTING: "lpt",
+    },
+)
+
+def _split_archive_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    split = assert_find_action(env, "LlvmModuleSplit")
+    compiles = [action for action in analysistest.target_actions(env) if action.mnemonic == "ZigClangCompile"]
+    asserts.equals(env, 3, len(compiles))
+    if split:
+        asserts.equals(env, 3, len(split.outputs.to_list()))
+        libraries = [library for item in target[CcInfo].linking_context.linker_inputs.to_list() for library in item.libraries if item.owner == target.label]
+        asserts.equals(env, 1, len(libraries))
+        if libraries:
+            compiled_objs = [action.outputs.to_list()[0] for action in compiles]
+            archive_objs = libraries[0].objects or libraries[0].pic_objects
+            asserts.equals(env, len(compiled_objs), len(archive_objs))
+            for obj in compiled_objs:
+                asserts.true(env, obj in archive_objs)
+    return analysistest.end(env)
+
+_split_archive_test = analysistest.make(
+    _split_archive_test_impl,
+    config_settings = _SETTINGS | {
+        _PARTITIONS_SETTING: 3,
+    },
+)
 
 def cc_codegen_test_suite(name):
     """Declare analysis tests for C/C++ toolchain code generation.
@@ -196,9 +306,14 @@ def cc_codegen_test_suite(name):
         ("fuzz", _fuzz_test, "//zig/tests/simple-binary:binary", {"message": "cannot be combined with Zig option '-ffuzz'"}),
         ("runtime_mode", _runtime_mode_test, "//zig/tests/simple-binary:binary", {"message": "cannot be combined with Zig option '--debug-rt=Debug'"}),
         ("assembly", _assembly_test, "//zig/tests/emit-attr:binary_emit_asm", {"message": "does not support linker_script or auxiliary assembly output"}),
+        ("split_partitions", _split_partitions_test, "//zig/tests/simple-binary:binary", {}),
+        ("split_partitions_lto", _split_partitions_lto_test, "//zig/tests/simple-binary:binary", {}),
+        ("split_archive", _split_archive_test, "//zig/tests/simple-library:library", {}),
+        ("invalid_partitions", _invalid_partitions_test, "//zig/tests/simple-binary:binary", {"message": "partitions must be at least 1"}),
     ] + ([
         ("split_exec", _split_exec_test, "//zig/tests/simple-binary:binary_split_exec", {}),
         ("distributed_lto", _distributed_lto_test, "//zig/tests/simple-binary:binary", {}),
+        ("distributed_lto_split", _distributed_lto_split_test, "//zig/tests/simple-binary:binary", {}),
     ] if bazel_features.cc.cc_common_is_in_rules_cc else []):
         test_name = name + "_" + suffix
         test_rule(name = test_name + "_actual", size = "small", target_under_test = target, tags = ["manual"], **attrs)
